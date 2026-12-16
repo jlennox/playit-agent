@@ -142,6 +142,9 @@ impl IpcServer {
             return Err(IpcError::AlreadyRunning);
         }
 
+        #[cfg(target_os = "windows")]
+        crate::windows::check_can_serve_pipe(&self.socket_path)?;
+
         if !endpoint.is_windows_named_pipe() {
             if let Some(parent) = endpoint
                 .filesystem_path()
@@ -179,6 +182,12 @@ impl IpcServer {
                                     }
                                 }
                             });
+                        }
+                        // On Windows each accept creates the next pipe instance. Access
+                        // denied there will not go away, so stop instead of retrying forever.
+                        #[cfg(target_os = "windows")]
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            return Err(IpcError::BindFailed(e));
                         }
                         Err(e) => {
                             tracing::error!("Accept error: {e}");

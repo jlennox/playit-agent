@@ -341,7 +341,14 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<(), DaemonError> {
     runtime.cancel_token.cancel();
     let has_secret = runtime.state_cache.status().await.has_secret;
     publish_stopping(&runtime, has_secret).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), await_ipc_shutdown(&mut runtime)).await;
+    let ipc_error = tokio::time::timeout(Duration::from_secs(5), await_ipc_shutdown(&mut runtime))
+        .await
+        .ok()
+        .flatten();
+    let result = match (result, ipc_error) {
+        (Ok(()), Some(ipc_error)) => Err(DaemonError::Ipc(ipc_error)),
+        (result, _) => result,
+    };
 
     match &result {
         Ok(()) => tracing::info!("playitd shutdown complete"),
@@ -356,7 +363,7 @@ struct DaemonRuntime {
     status_context: StatusContext,
     cancel_token: CancellationToken,
     ipc_server: Arc<IpcServer>,
-    ipc_handle: Option<JoinHandle<()>>,
+    ipc_handle: Option<JoinHandle<Result<(), IpcError>>>,
     state_cache: Arc<StateCache>,
     event_tx: broadcast::Sender<ServiceUpdate>,
     certs: CertManager,
@@ -462,10 +469,16 @@ async fn initialize_runtime(
     let ipc_handle = match options.ipc {
         IpcMode::Socket => {
             let listener = ipc_server.bind_listener().await.map_err(DaemonError::Ipc)?;
+            let cancel_token = cancel_token.clone();
             tokio::spawn(async move {
-                if let Err(e) = server.run(listener).await {
-                    tracing::error!("IPC server error: {e}");
+                let result = server.run(listener).await;
+                if let Err(e) = &result {
+                    // Without IPC nothing can control or set up the daemon, so stop it
+                    // and let the error decide the exit status.
+                    tracing::error!("IPC server error, shutting down: {e}");
+                    cancel_token.cancel();
                 }
+                result
             })
         }
         IpcMode::Stdio => tokio::spawn(async move {
@@ -475,6 +488,7 @@ async fn initialize_runtime(
             {
                 tracing::error!("IPC stdio error: {e}");
             }
+            Ok(())
         }),
     };
 
@@ -903,9 +917,11 @@ async fn publish_stopping(runtime: &DaemonRuntime, has_secret: bool) {
     .await;
 }
 
-async fn await_ipc_shutdown(runtime: &mut DaemonRuntime) {
-    if let Some(handle) = runtime.ipc_handle.take() {
-        let _ = handle.await;
+/// Returns the error the IPC server stopped with, if any.
+async fn await_ipc_shutdown(runtime: &mut DaemonRuntime) -> Option<IpcError> {
+    match runtime.ipc_handle.take()?.await {
+        Ok(Err(error)) => Some(error),
+        _ => None,
     }
 }
 

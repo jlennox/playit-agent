@@ -12,6 +12,10 @@ use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use playit_ipc::ipc::IpcError;
 use widestring::U16CString;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -31,8 +35,53 @@ const PRIVATE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)";
 
 pub const DASHBOARD_URL: &str = "https://playit.gg/account/tunnels";
 
+fn is_service_pipe(socket_path: &str) -> bool {
+    socket_path.eq_ignore_ascii_case(playit_ipc::ipc::get_default_socket_path())
+}
+
+/// Clients that are not given a socket path trust the default pipe to be the playit
+/// service, and its DACL only lets SYSTEM and Administrators create the server instances
+/// each accept needs. A daemon run by a plain user would take the service's name and
+/// then fail every accept, leaving its clients hanging, so refuse to start one there.
+pub fn check_can_serve_pipe(socket_path: &str) -> Result<(), IpcError> {
+    if !is_service_pipe(socket_path) || can_create_service_pipe_instances()? {
+        return Ok(());
+    }
+    Err(IpcError::BindFailed(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{socket_path} belongs to the playit service and needs an elevated prompt. \
+             Start the playit service instead, run from an elevated prompt, or pass \
+             --socket-path \\\\.\\pipe\\<name> (and the same to the GUI or CLI)"
+        ),
+    )))
+}
+
+/// The service pipe's DACL gives full access, including FILE_CREATE_PIPE_INSTANCE, only
+/// to SYSTEM and Administrators, so ask about those groups directly. An admin's
+/// non-elevated token holds Administrators only as deny-only, which does not count.
+fn can_create_service_pipe_instances() -> Result<bool, IpcError> {
+    let check = |sid_type| token_has_well_known_sid(sid_type).map_err(IpcError::BindFailed);
+    Ok(check(WinLocalSystemSid)? || check(WinBuiltinAdministratorsSid)?)
+}
+
+fn token_has_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
+    let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_len = sid.len() as u32;
+    let sid = sid.as_mut_ptr().cast();
+    if unsafe { CreateWellKnownSid(sid_type, std::ptr::null_mut(), sid, &mut sid_len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut is_member = 0;
+    // A null token checks the calling thread's effective token.
+    if unsafe { CheckTokenMembership(std::ptr::null_mut(), sid, &mut is_member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(is_member != 0)
+}
+
 pub fn pipe_security_descriptor(socket_path: &str) -> Result<SecurityDescriptor, IpcError> {
-    let sddl = if socket_path.eq_ignore_ascii_case(playit_ipc::ipc::get_default_socket_path()) {
+    let sddl = if is_service_pipe(socket_path) {
         SERVICE_PIPE_SDDL
     } else {
         PRIVATE_PIPE_SDDL
